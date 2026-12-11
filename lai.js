@@ -1,7 +1,7 @@
 /*!
  * @name lai聚合源
  * @description lai 自己的聚合音乐源：多后端并行竞速 + 探活验证，取最快能播的地址。配置区可自由增删后端。
- * @version 1.0.0
+ * @version 1.0.1
  * @author lai
  */
 
@@ -18,7 +18,7 @@ const CONFIG = {
     tx: ['vkeys', 'vkeysOld', 'qqOfficial', 'zddyr', 'gdstudio', 'haitangw'],
     wy: ['wyOfficial', 'bugpk', 'chksz', 'zddyr', 'gdstudio', 'haitangw', 'outer'],
     kg: ['haitangwResolve', 'zddyr', 'kugouOfficial', 'gdstudio'],
-    kw: ['zddyr', 'kwStream', 'kuwoOfficial', 'kuwoCar', 'haitangw'],
+    kw: ['zddyr', 'kuwoOfficial', 'kwAnti', 'haitangw', 'kwStream', 'kuwoCar'],
     mg: ['zddyr', 'zddyrFull', 'miguOfficial', 'gdstudio'],
   },
 }
@@ -72,7 +72,7 @@ function isHttpUrl(u) {
 }
 
 // 探活：Range 取头 1KB，200/206 且不是网页/JSON 才算能播
-async function probeUrl(url) {
+async function probeUrl(url, intervalSec) {
   if (!CONFIG.probe) return true
   try {
     const res = await withTimeout(httpFetch(url, {
@@ -82,6 +82,12 @@ async function probeUrl(url) {
     if (res.statusCode !== 200 && res.statusCode !== 206) return false
     const ct = String(res.headers['content-type'] || res.headers['Content-Type'] || '').toLowerCase()
     if (ct.includes('text/html') || ct.includes('application/json')) return false
+    // 2026-12-12：试听片段也是真文件、探活能过，但只有十来秒（酷我付费歌 mobi 回 duration:11）。
+    // 按歌曲时长估文件大小：总大小明显小于时长×80kbps 的判试听、拒绝，让其他后端胜出。
+    const cr = String(res.headers['content-range'] || res.headers['Content-Range'] || '')
+    const total = parseInt((cr.match(/\/(\d+)\s*$/) || [])[1] || '0', 10)
+    const iv = parseInt(intervalSec || '0', 10) || 0
+    if (iv > 40 && total > 0 && total < iv * 10000) return false
     return true
   } catch (e) {
     return false
@@ -279,9 +285,23 @@ async function kwOfficial(ctx) {
   if (!pair) throw new Error('酷我官方不支持此音质')
   const url = 'https://mobi.kuwo.cn/mobi.s?type=convert_url_with_sign&br=' + pair[0] + '&format=' + pair[1] + '&rid=' + ctx.songmid + '&sig=0'
   const res = await httpFetch(url, { headers: { 'User-Agent': UA } })
+  const d = (res.body && res.body.data) || {}
+  // 付费歌 mobi 回试听：bitrate:1 / duration:11，直接拒绝走其他后端
+  if (Number(d.bitrate) === 1 || (Number(d.duration) > 0 && Number(d.duration) <= 30)) throw new Error('酷我官方试听片段')
   const u = pickUrl(res.body, [['data', 'url'], ['url']])
   if (u) return u
   throw new Error('酷我官方无数据')
+}
+
+const KW_ANTI = { '128k': ['128kmp3', 'mp3'], '192k': ['320kmp3', 'mp3'], '320k': ['320kmp3', 'mp3'], flac: ['2000kflac', 'flac'], flac24bit: ['2000kflac', 'flac'], hires: ['2000kflac', 'flac'] }
+async function kwAnti(ctx) {
+  const pair = KW_ANTI[ctx.quality]
+  if (!pair) throw new Error('酷我 antiserver 不支持此音质')
+  const url = 'https://antiserver.kuwo.cn/anti.s?format=' + pair[1] + '&rid=MUSIC_' + ctx.songmid + '&type=convert_url3&br=' + pair[0] + '&from=web'
+  const res = await httpFetch(url, { headers: { 'User-Agent': UA } })
+  const u = pickUrl(res.body, [['url'], ['data', 'url']])
+  if (u) return u
+  throw new Error('酷我 antiserver 无数据')
 }
 
 async function kwCar(ctx) {
@@ -430,6 +450,7 @@ const BACKENDS = {
   kw: {
     zddyr: (ctx) => zddyr(ctx, true),
     kwStream,
+    kwAnti,
     kuwoOfficial: kwOfficial,
     kuwoCar: kwCar,
     haitangw,
@@ -452,7 +473,7 @@ function raceQuality(source, songmid, quality, musicInfo) {
     withTimeout(BACKENDS[source][name](ctx), CONFIG.backendTimeout + 2000, name)
       .then(async (url) => {
         if (!isHttpUrl(url)) throw new Error(name + ' 返回非地址')
-        const ok = await probeUrl(url)
+        const ok = await probeUrl(url, musicInfo && (musicInfo.interval || musicInfo.duration))
         if (!ok) throw new Error(name + ' 地址探活失败')
         return url
       })
