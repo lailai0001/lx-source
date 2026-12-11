@@ -1,7 +1,7 @@
 /*!
  * @name lai聚合源
  * @description lai 自己的聚合音乐源：多后端并行竞速 + 探活验证，取最快能播的地址。配置区可自由增删后端。
- * @version 1.0.1
+ * @version 1.0.2
  * @author lai
  */
 
@@ -18,7 +18,7 @@ const CONFIG = {
     tx: ['vkeys', 'vkeysOld', 'qqOfficial', 'zddyr', 'gdstudio', 'haitangw'],
     wy: ['wyOfficial', 'bugpk', 'chksz', 'zddyr', 'gdstudio', 'haitangw', 'outer'],
     kg: ['haitangwResolve', 'zddyr', 'kugouOfficial', 'gdstudio'],
-    kw: ['zddyr', 'kuwoOfficial', 'kwAnti', 'haitangw', 'kwStream', 'kuwoCar'],
+    kw: ['kwCross', 'zddyr', 'kuwoOfficial', 'kwAnti', 'haitangw', 'kwStream', 'kuwoCar'],
     mg: ['zddyr', 'zddyrFull', 'miguOfficial', 'gdstudio'],
   },
 }
@@ -72,7 +72,7 @@ function isHttpUrl(u) {
 }
 
 // 探活：Range 取头 1KB，200/206 且不是网页/JSON 才算能播
-async function probeUrl(url, intervalSec) {
+async function probeUrl(url, intervalSec, quality) {
   if (!CONFIG.probe) return true
   try {
     const res = await withTimeout(httpFetch(url, {
@@ -86,8 +86,15 @@ async function probeUrl(url, intervalSec) {
     // 按歌曲时长估文件大小：总大小明显小于时长×80kbps 的判试听、拒绝，让其他后端胜出。
     const cr = String(res.headers['content-range'] || res.headers['Content-Range'] || '')
     const total = parseInt((cr.match(/\/(\d+)\s*$/) || [])[1] || '0', 10)
-    const iv = parseInt(intervalSec || '0', 10) || 0
+    let iv = parseInt(intervalSec || '0', 10) || 0
+    if (iv <= 40) { const mm = String(intervalSec || '').match(/(\d+):(\d+)/); if (mm) iv = parseInt(mm[1], 10) * 60 + parseInt(mm[2], 10) }
     if (iv > 40 && total > 0 && total < iv * 10000) return false
+    // 2026-12-12：请求 flac/320k 时拒绝明显不够档位的文件（酷我免费后端只回 128k），
+    // 让跨平台腿的真高清胜出；全失败时降级链会回落到 128k。
+    if (iv > 40 && total > 0 && quality) {
+      if ((quality === 'flac' || quality === 'flac24bit' || quality === 'hires') && total < iv * 60000) return false
+      if (quality === '320k' && total < iv * 30000) return false
+    }
     return true
   } catch (e) {
     return false
@@ -448,6 +455,7 @@ const BACKENDS = {
     gdstudio,
   },
   kw: {
+    kwCross,
     zddyr: (ctx) => zddyr(ctx, true),
     kwStream,
     kwAnti,
@@ -463,6 +471,71 @@ const BACKENDS = {
   },
 }
 
+// ==================== 酷我跨平台腿 ====================
+// 酷我免费接口 320k/flac 被会员墙挡（只回试听或 128k）；同一首歌去网易云/QQ 现搜匹配
+// （歌名+歌手+时长±4秒），用那边的后端解析真 320k/flac。
+function normSongName(s) {
+  return String(s || '').toLowerCase().replace(/[\s\-_/()（）【】\[\]·.,，。:：'"]/g, '')
+}
+function parseIntervalSec(iv) {
+  if (typeof iv === 'number') return iv
+  const m = String(iv || '').match(/(\d+):(\d+)/)
+  return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : 0
+}
+async function kwCross(ctx) {
+  const mi = ctx.musicInfo || {}
+  const name = String(mi.name || '')
+  const singer = String(mi.singer || '')
+  if (!name) throw new Error('跨平台缺歌名')
+  const kwd = singer ? name + ' ' + singer : name
+  const ivSec = parseIntervalSec(mi.interval || mi.duration)
+  const nName = normSongName(name)
+  const nSinger = normSongName(singer)
+  // 咪咕搜索（机房出口可达性最好）
+  try {
+    const mgUrl = 'https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/search_all.do?text=' + encodeURIComponent(kwd) +
+      '&pageNo=1&pageSize=10&searchSwitch=' + encodeURIComponent(JSON.stringify({ song: 1 }))
+    const mr = await httpFetch(mgUrl, { headers: { 'User-Agent': UA } })
+    const mlist = (mr.body && mr.body.songResultData && mr.body.songResultData.result) || []
+    for (const s of mlist) {
+      if (normSongName(s.name) !== nName) continue
+      const art = ((s.singers || [])[0] || {}).name || ''
+      if (nSinger && normSongName(art) && normSongName(art) !== nSinger && normSongName(art).indexOf(nSinger) < 0 && nSinger.indexOf(normSongName(art)) < 0) continue
+      const dur = parseIntervalSec(s.length || s.duration || '')
+      if (ivSec > 0 && dur > 0 && Math.abs(dur - ivSec) > 4) continue
+      if (!s.copyrightId) continue
+      return await raceQuality('mg', String(s.copyrightId), ctx.quality, mi)
+    }
+  } catch (e) {}
+  // 网易云搜索
+  try {
+    const wyUrl = 'https://music.163.com/api/search/get/web?csrf_token=&type=1&offset=0&total=true&limit=10&s=' + encodeURIComponent(kwd)
+    const wr = await httpFetch(wyUrl, { headers: { 'User-Agent': UA, Referer: 'https://music.163.com/' } })
+    const songs = (((wr.body || {}).result || {}).songs) || []
+    for (const s of songs) {
+      if (normSongName(s.name) !== nName) continue
+      const art = ((s.artists || [])[0] || {}).name || ''
+      if (nSinger && normSongName(art) && normSongName(art) !== nSinger && normSongName(art).indexOf(nSinger) < 0 && nSinger.indexOf(normSongName(art)) < 0) continue
+      const dur = Math.round((s.duration || 0) / 1000)
+      if (ivSec > 0 && dur > 0 && Math.abs(dur - ivSec) > 4) continue
+      return await raceQuality('wy', String(s.id), ctx.quality, mi)
+    }
+  } catch (e) {}
+  // QQ 搜索
+  const txUrl = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298&new_json=1&remoteplace=txt.yqq.song&searchid=1&t=0&aggr=1&cr=1&catZhida=1&lossless=0&flag_qc=0&p=1&n=10&w=' + encodeURIComponent(kwd) + '&format=json'
+  const tr = await httpFetch(txUrl, { headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' } })
+  const tlist = ((((tr.body || {}).data || {}).song || {}).list) || []
+  for (const s of tlist) {
+    if (normSongName(s.name) !== nName) continue
+    const art = ((s.singer || [])[0] || {}).name || ''
+    if (nSinger && normSongName(art) && normSongName(art) !== nSinger && normSongName(art).indexOf(nSinger) < 0 && nSinger.indexOf(normSongName(art)) < 0) continue
+    const dur = s.interval || 0
+    if (ivSec > 0 && dur > 0 && Math.abs(dur - ivSec) > 4) continue
+    return await raceQuality('tx', String(s.mid), ctx.quality, mi)
+  }
+  throw new Error('跨平台无匹配')
+}
+
 // ==================== 竞速引擎 ====================
 // 全部后端并行：谁先拿到地址且探活通过，谁胜出；全军覆没则抛聚合错误
 function raceQuality(source, songmid, quality, musicInfo) {
@@ -473,7 +546,7 @@ function raceQuality(source, songmid, quality, musicInfo) {
     withTimeout(BACKENDS[source][name](ctx), CONFIG.backendTimeout + 2000, name)
       .then(async (url) => {
         if (!isHttpUrl(url)) throw new Error(name + ' 返回非地址')
-        const ok = await probeUrl(url, musicInfo && (musicInfo.interval || musicInfo.duration))
+        const ok = await probeUrl(url, musicInfo && (musicInfo.interval || musicInfo.duration), quality)
         if (!ok) throw new Error(name + ' 地址探活失败')
         return url
       })
